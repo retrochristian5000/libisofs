@@ -152,6 +152,8 @@ jobs:
           {
               if (iso_init() < 0)
                   return 1;
+              if (iso_set_local_charset((char *) "UTF-8", 0) < 0)
+                  return 1;
               iso_finish();
               return 0;
           }
@@ -169,3 +171,11 @@ jobs:
             -o "$RUNNER_TEMP/libisofs-consumer"
 
           "$RUNNER_TEMP/libisofs-consumer"
+
+          # Static-only metadata must also work for ordinary pkg-config users.
+          read -r -a pc_flags <<< "$("$pkgconf" --cflags --libs libisofs-1)"
+          "$CC" -std=gnu11 -Werror=strict-prototypes -arch "$ARCH" \
+            -isysroot "$SDKROOT" -mmacosx-version-min="$DEPLOYMENT" \
+            "$RUNNER_TEMP/libisofs-consumer.c" "${pc_flags[@]}" \
+            -o "$RUNNER_TEMP/libisofs-consumer-default"
+          "$RUNNER_TEMP/libisofs-consumer-default"

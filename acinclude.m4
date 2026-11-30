@@ -109,28 +109,37 @@ AC_DEFUN_ONCE([LIBBURNIA_CHECK_ICONV],
 [
   AC_REQUIRE([AC_PROG_CC])
 
-  dnl Check whether it is allowed to link with -liconv
-  AC_MSG_CHECKING([for iconv() in separate -liconv ])
-  libburnia_liconv="no"
+  AC_ARG_VAR([ICONV_LIBS], [Link flags for the selected iconv implementation])
   libburnia_save_LIBS="$LIBS"
-  LIBS="$LIBS -liconv"
-  AC_LINK_IFELSE(
-    [AC_LANG_PROGRAM(
-       [[#include <stdlib.h>
+  AC_MSG_CHECKING([for linkable iconv_open, iconv and iconv_close])
+  libburnia_iconv_ok=no
+  AS_IF([test "${ICONV_LIBS+set}" = set], [
+    libburnia_iconv_candidates=explicit
+  ], [
+    AS_CASE([$host_os], [darwin*],
+      [libburnia_iconv_candidates="separate builtin"],
+      [libburnia_iconv_candidates="builtin separate"])
+  ])
+  for libburnia_iconv_candidate in $libburnia_iconv_candidates; do
+    AS_CASE([$libburnia_iconv_candidate],
+      [builtin], [ICONV_LIBS=],
+      [separate], [ICONV_LIBS=-liconv])
+    LIBS="$ICONV_LIBS $libburnia_save_LIBS"
+    AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM(
+        [[#include <stdlib.h>
 #include <iconv.h>]],
-       [[iconv_t cd = iconv_open("", "");
-         iconv(cd, NULL, NULL, NULL, NULL);
-         iconv_close(cd);]])],
-    [libburnia_liconv="yes"],
-    [LIBS="$libburnia_save_LIBS"])
-  AC_MSG_RESULT([$libburnia_liconv])
-
-  if test x"$libburnia_save_LIBS" = x"$LIBS"
-  then
-    dnl GNU iconv has no function iconv() but libiconv() and a macro iconv()
-    dnl It is not tested whether this is detected by above macro.
-    AC_CHECK_LIB(iconv, libiconv, , )
-  fi
+        [[iconv_t cd = iconv_open("UTF-8", "UTF-8");
+          if (cd == (iconv_t)-1) return 1;
+          size_t result = iconv(cd, NULL, NULL, NULL, NULL);
+          return iconv_close(cd) != 0 || result == (size_t)-1;]])],
+      [libburnia_iconv_ok=yes; break])
+  done
+  LIBS="$libburnia_save_LIBS"
+  AC_MSG_RESULT([$libburnia_iconv_ok (${ICONV_LIBS:-none})])
+  AS_IF([test "x$libburnia_iconv_ok" != xyes],
+    [AC_MSG_ERROR([iconv header/library link failed; check config.log, SDK, CPPFLAGS and ICONV_LIBS])])
+  AC_SUBST([ICONV_LIBS])
 
   dnl Check for iconv(..., const char **inbuf, ...)
   AC_MSG_CHECKING([for const qualifier with iconv() ])

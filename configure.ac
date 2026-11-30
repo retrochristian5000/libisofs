@@ -168,26 +168,8 @@ AC_CHECK_FUNC([fseeko])
 AS_IF([test "x$ac_cv_func_fseeko" != xyes],
       [AC_MSG_ERROR([Libisofs requires largefile support.])])
 
-dnl If iconv(3) is in an extra lib, then it gets added to variable LIBS.
-dnl If not, then no -liconv will be added.
+dnl Resolve the header and all three iconv symbols with the same compiler.
 LIBBURNIA_CHECK_ICONV
-
-dnl Preserve a separately linked iconv dependency for static consumers.
-dnl LIBBURNIA_CHECK_ICONV adds -liconv to LIBS only when the platform needs it.
-ICONV_LIBS=
-case " $LIBS " in
-    *" -liconv "*) ICONV_LIBS="-liconv" ;;
-esac
-AC_SUBST([ICONV_LIBS])
-
-dnl To abort configuration if iconv() still cannot be compiled
-LIBBURNIA_ASSERT_ICONV
-
-dnl LIBBURNIA_CHECK_ICONV temporarily adds -liconv to global LIBS when Darwin
-dnl needs the SDK's separate iconv link name. Keep that dependency only in
-dnl ICONV_LIBS after the assertion so Automake does not link it twice.
-LIBS="$libburnia_save_LIBS"
-
 
 dnl GNU Libtool documents LT_INIT as the supported entry point.
 dnl bootstrap installs the Libtool M4 files before aclocal, so there is no
@@ -564,6 +546,17 @@ else
     echo "disabled run of ldconfig during installation on GNU/Linux"
 fi  
 AC_SUBST([LIBBURNIA_LDCONFIG_CMD])
+
+dnl A static-only installation must expose its link dependencies even
+dnl to consumers which do not request pkg-config --static.
+PC_PUBLIC_DEPS=
+PC_PRIVATE_DEPS="$THREAD_LIBS $ICONV_LIBS $ZLIB_LIBS $LIBACL_LIBS $LIBJTE_LIBS"
+AS_IF([test "x$enable_shared" = xno], [
+    PC_PUBLIC_DEPS="$PC_PRIVATE_DEPS"
+    PC_PRIVATE_DEPS=
+])
+AC_SUBST([PC_PUBLIC_DEPS])
+AC_SUBST([PC_PRIVATE_DEPS])
 
 AC_CONFIG_FILES([
 	Makefile

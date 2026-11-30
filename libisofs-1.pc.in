@@ -7,6 +7,6 @@ Name: libisofs
 Description: ISO9660 filesystem creation library
 Version: @VERSION@
 Requires: 
-Libs: -L${libdir} -lisofs
-Libs.private: @THREAD_LIBS@ @ICONV_LIBS@ @ZLIB_LIBS@ @LIBACL_LIBS@ @LIBJTE_LIBS@
+Libs: -L${libdir} -lisofs @PC_PUBLIC_DEPS@
+Libs.private: @PC_PRIVATE_DEPS@
 Cflags: -I${includedir}/libisofs
