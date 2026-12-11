@@ -65,6 +65,20 @@ else
   exit 1
 fi
 
-"$ACLOCAL" -I .
-"$AUTOCONF"
-"$AUTOMAKE" --foreign --add-missing --copy --include-deps
+# LT_INIT and its companion definitions must all come from the selected
+# libtoolize, not a partial copy supplemented by aclocal's system directories.
+# configure.ac declares the source root as its macro directory.
+for file in libtool.m4 ltoptions.m4 ltsugar.m4 ltversion.m4 'lt~obsolete.m4' ltmain.sh
+do
+  if test ! -s "$file"
+  then
+    echo "bootstrap: selected libtoolize did not provide $file" >&2
+    exit 1
+  fi
+done
+
+# Regenerate even when a cached aclocal.m4/configure is newer than the
+# copied macro files. Never continue to the next generator on failure.
+"$ACLOCAL" -I . --force || exit 1
+"$AUTOCONF" --force || exit 1
+"$AUTOMAKE" --foreign --add-missing --copy --include-deps || exit 1
