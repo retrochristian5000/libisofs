@@ -49,21 +49,37 @@ fi
 # Respect an explicitly selected GNU libtoolize. On macOS GNU Libtool is
 # conventionally installed as glibtoolize to avoid colliding with Apple's
 # unrelated /usr/bin/libtool.
+# A failed version probe must not admit a foreign or broken generator.
+gnu_libtoolize ()
+{
+  command -v "$1" >/dev/null 2>&1 || return 1
+  libtoolize_version=$("$1" --version 2>/dev/null) || return 1
+  case "$libtoolize_version" in
+    *'GNU libtool'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+unset LIBTOOL _lt_pkgdatadir LIBTOOLIZE_OPTIONS
 if test -n "$LIBTOOLIZE"
 then
-  "$LIBTOOLIZE" --copy --force || exit 1
-elif command -v glibtoolize >/dev/null 2>&1
+  if ! gnu_libtoolize "$LIBTOOLIZE"
+  then
+    echo "bootstrap: selected libtoolize is not usable GNU Libtool: $LIBTOOLIZE" >&2
+    exit 1
+  fi
+elif command -v glibtoolize >/dev/null 2>&1 && gnu_libtoolize glibtoolize
 then
-  # macOS installs GNU Libtool under the collision-free glibtoolize name.
-  # Prefer it wherever present instead of spawning uname just to identify Darwin.
-  glibtoolize --copy --force || exit 1
-elif command -v libtoolize >/dev/null 2>&1
+  LIBTOOLIZE=glibtoolize
+elif command -v libtoolize >/dev/null 2>&1 && gnu_libtoolize libtoolize
 then
-  libtoolize --copy --force || exit 1
+  LIBTOOLIZE=libtoolize
 else
-  echo "bootstrap: GNU libtoolize/glibtoolize not found" >&2
+  echo "bootstrap: usable GNU libtoolize/glibtoolize not found" >&2
   exit 1
 fi
+export LIBTOOLIZE
+"$LIBTOOLIZE" --copy --force || exit 1
 
 # LT_INIT and its companion definitions must all come from the selected
 # libtoolize, not a partial copy supplemented by aclocal's system directories.
