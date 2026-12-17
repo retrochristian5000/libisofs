@@ -26,17 +26,26 @@ ACLOCAL_PATH=
 export ACLOCAL_PATH
 
 # Automake and aclocal are one suite and must be kept at the same version.
-automake_version=
-for word in `"$AUTOMAKE" --version 2>/dev/null | sed -n '1p'`
-do
-  automake_version=$word
-done
-aclocal_version=
-for word in `"$ACLOCAL" --version 2>/dev/null | sed -n '1p'`
-do
-  aclocal_version=$word
-done
-if test -z "$automake_version" || test "$automake_version" != "$aclocal_version"
+# Do not pipe --version through an unselected tool: that would hide its
+# exit status and could admit a different sed from the one QEMU selected.
+gnu_automake_version ()
+{
+  banner=$("$1" --version) || return 1
+  banner=${banner%%'
+'*}
+  case "$banner" in
+    *' (GNU automake) '*) version=${banner##* } ;;
+    *) return 1 ;;
+  esac
+  case "$version" in
+    [0-9]*.[0-9]*) printf '%s\n' "$version" ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! automake_version=$(gnu_automake_version "$AUTOMAKE") ||
+   ! aclocal_version=$(gnu_automake_version "$ACLOCAL") ||
+   test "$automake_version" != "$aclocal_version"
 then
   echo "bootstrap: AUTOMAKE and ACLOCAL must come from the same GNU Automake version" >&2
   exit 1
