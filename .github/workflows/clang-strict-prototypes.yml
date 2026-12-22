@@ -11,6 +11,8 @@ on:
       - 'bootstrap'
       - 'libisofs/libisofs.h'
       - 'libisofs/messages.c'
+      - 'libisofs/rockridge_read.c'
+      - 'test/test_susp_bounds.c'
       - 'libisofs/hfsplus.h'
       - 'libisofs/hfsplus_decompose.c'
       - 'libisofs/hfsplus_classes.c'
@@ -27,6 +29,8 @@ on:
       - 'bootstrap'
       - 'libisofs/libisofs.h'
       - 'libisofs/messages.c'
+      - 'libisofs/rockridge_read.c'
+      - 'test/test_susp_bounds.c'
       - 'libisofs/hfsplus.h'
       - 'libisofs/hfsplus_decompose.c'
       - 'libisofs/hfsplus_classes.c'
@@ -52,6 +56,14 @@ jobs:
             autoconf automake clang libtool llvm pkg-config zlib1g-dev
       - name: Audit declarations and definitions
         run: python3 test/test_strict_prototypes.py
+      - name: Verify Rock Ridge continuation and record bounds
+        run: |
+          cc -DHAVE_STDINT_H=1 -DHAVE_TIMEGM=1 -D_GNU_SOURCE \
+            -Ilibisofs -std=gnu11 -ffunction-sections -fdata-sections \
+            -fsanitize=address,undefined -g test/test_susp_bounds.c \
+            libisofs/rockridge_read.c libisofs/util.c \
+            -Wl,--gc-sections,--wrap=realloc -o /tmp/libisofs-susp-bounds
+          /tmp/libisofs-susp-bounds
       - name: Compile public header with strict prototypes
         shell: bash
         run: |
@@ -100,3 +112,32 @@ jobs:
           grep -Eq '^OBJDUMP=.*llvm-objdump' libtool
           grep -Eq '^STRIP=.*llvm-strip' libtool
           make -j2 CFLAGS='-O2 -Werror=strict-prototypes'
+
+      - name: Round-trip Rock Ridge with an El Torito catalog
+        working-directory: build-strict
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir -p "$fixture/tree/isolinux"
+          name="$(python3 -c 'print("Long Rock Ridge name " + "x" * 200)')"
+          printf 'Rock Ridge payload\n' > "$fixture/tree/$name"
+          ln -s "$name" "$fixture/tree/long-link"
+          dd if=/dev/zero of="$fixture/tree/isolinux/boot.img" bs=2048 count=1 status=none
+          demo/demo -iso -R -b /isolinux/boot.img "$fixture/tree" "$fixture/boot.iso"
+          demo/demo -iso_read "$fixture/boot.iso" > "$fixture/listing"
+          grep -F -- "$name" "$fixture/listing"
+          grep -F -- "long-link -> $name" "$fixture/listing"
+          python3 - "$fixture/boot.iso" <<'PY'
+          import pathlib, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          record = data[17 * 2048:18 * 2048]
+          assert record[:30] == b"\0CD001\1EL TORITO SPECIFICATION"
+          lba, = struct.unpack_from("<I", record, 71)
+          catalog = data[lba * 2048:(lba + 1) * 2048]
+          assert catalog[:2] == b"\1\0" and catalog[30:32] == b"\x55\xaa"
+          assert sum(struct.unpack("<16H", catalog[:32])) % 65536 == 0
+          assert catalog[32] == 0x88
+          print("Rock Ridge filesystem and El Torito catalog round-trip passed")
+          PY

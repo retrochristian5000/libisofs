@@ -61,9 +61,12 @@ susp_iter_new(IsoDataSource *src, struct ecma119_dir_record *record,
         return NULL;
     }
 
-    iter->base = record->file_id + record->len_fi[0] + pad;
-    iter->pos = len_skp; /* 0 in most cases */
     iter->size = record->len_dr[0] - record->len_fi[0] - 33 - pad;
+    /* Do not form a pointer beyond a malformed directory record. */
+    iter->base = (uint8_t *) record;
+    if (iter->size >= 0)
+        iter->base += record->len_dr[0] - iter->size;
+    iter->pos = len_skp; /* 0 in most cases */
     iter->src = src;
     iter->msgid = msgid;
     iter->fs_blocks = fs_blocks;
@@ -91,13 +94,17 @@ int susp_iter_next(SuspIterator *iter, struct susp_sys_user_entry **sue,
                    int flag)
 {
     struct susp_sys_user_entry *entry;
+    int remaining;
 
-process_entry:;
-    entry = (struct susp_sys_user_entry*)(iter->base + iter->pos);
+process_entry:
+    remaining = iter->size - iter->pos;
+    entry = NULL;
+    if (remaining >= 4)
+        entry = (struct susp_sys_user_entry *)(iter->base + iter->pos);
 
     if (flag & 1) {
         /* Yet unclear whether it is SUSP at all */
-        if (iter->size < 7)
+        if (remaining < 7)
             return 0;
         if (!SUSP_SIG(entry, 'S', 'P'))
             return 0;
@@ -108,7 +115,11 @@ process_entry:;
         /* In case of CE hop do not run this check again */
         flag &= ~1;
     }
-    if ( (iter->pos + 4 > iter->size) || (SUSP_SIG(entry, 'S', 'T'))) {
+    /* A System Use Entry includes its four-byte header in its length. */
+    if (entry && (entry->len_sue[0] < 4 ||
+                  entry->len_sue[0] > remaining))
+        goto damaged;
+    if (!entry || SUSP_SIG(entry, 'S', 'T')) {
 
         /* 
          * End of the System Use Area or Continuation Area.
@@ -117,18 +128,24 @@ process_entry:;
          */
         if (iter->ce_len) {
             uint32_t block, nblocks, skipped_blocks, skipped_bytes;
+            uint8_t *buffer;
 
             /* A CE was found, there is another continuation area */
             skipped_blocks = iter->ce_off / BLOCK_SIZE;
             skipped_bytes = skipped_blocks * BLOCK_SIZE;
+            if (iter->ce_len > ISO_SUSP_MAX_CE_BYTES)
+                return ISO_SUSP_WRONG_CE_SIZE;
             nblocks = DIV_UP(iter->ce_off - skipped_bytes + iter->ce_len,
                              BLOCK_SIZE);
-            if (nblocks <= 0 || iter->ce_len > ISO_SUSP_MAX_CE_BYTES)
+            if (nblocks == 0)
                 return ISO_SUSP_WRONG_CE_SIZE;
             if (((uint64_t) iter->ce_block) + skipped_blocks + nblocks >
                 (uint64_t) iter->fs_blocks)
                 return ISO_SUSP_WRONG_CE_SIZE;
-            iter->buffer = realloc(iter->buffer, nblocks * BLOCK_SIZE);
+            buffer = realloc(iter->buffer, nblocks * BLOCK_SIZE);
+            if (buffer == NULL)
+                return ISO_OUT_OF_MEM;
+            iter->buffer = buffer;
 
             /* Read blocks needed to cache the given CE area range */
             for (block = 0; block < nblocks; ++block) {
@@ -144,23 +161,19 @@ process_entry:;
             iter->pos = 0;
             iter->size = iter->ce_len;
             iter->ce_len = 0;
-            entry = (struct susp_sys_user_entry*)iter->base;
+            /* Apply the same bounds and ST checks to the new area. */
+            goto process_entry;
         } else {
             return 0;
         }
     }
 
-    if (entry->len_sue[0] == 0) {
-        /* a wrong image with this lead us to a infinity loop */
-        iso_msg_submit(iter->msgid, ISO_WRONG_RR, 0,
-                      "Damaged RR/SUSP information.");
-        return ISO_WRONG_RR;
-    }
-
     iter->pos += entry->len_sue[0];
 
     if (SUSP_SIG(entry, 'C', 'E')) {
-        /* Continuation entry */
+        /* SUSP 5.1: three eight-byte both-endian fields plus header. */
+        if (entry->len_sue[0] != 28)
+            goto damaged;
         if (iter->ce_len) {
             int ret;
             ret = iso_msg_submit(iter->msgid, ISO_UNSUPPORTED_SUSP, 0,
@@ -189,8 +202,24 @@ process_entry:;
         goto process_entry;
     }
 
+    /* These two version-1 fields are decoded directly by fs_image.c. */
+    if (entry->version[0] == 1) {
+        if (SUSP_SIG(entry, 'E', 'R') &&
+            (entry->len_sue[0] < 8 ||
+             entry->data.ER.len_id[0] + entry->data.ER.len_des[0] +
+             entry->data.ER.len_src[0] > entry->len_sue[0] - 8))
+            goto damaged;
+        if (SUSP_SIG(entry, 'C', 'L') && entry->len_sue[0] < 12)
+            goto damaged;
+    }
+
     *sue = entry;
     return ISO_SUCCESS;
+
+damaged:
+    iso_msg_submit(iter->msgid, ISO_WRONG_RR, 0,
+                   "Damaged RR/SUSP information.");
+    return ISO_WRONG_RR;
 }
 
 void susp_iter_free(SuspIterator *iter)
@@ -251,6 +280,8 @@ int read_rr_TF(struct susp_sys_user_entry *tf, struct stat *st)
         return ISO_WRONG_ARG_VALUE;
     }
     
+    if (tf->len_sue[0] < 5)
+        return ISO_WRONG_RR;
     if (tf->data.TF.flags[0] & (1 << 7)) {
         /* long form */
         s = 17;
@@ -335,7 +366,7 @@ int read_rr_TF(struct susp_sys_user_entry *tf, struct stat *st)
  */
 int read_rr_NM(struct susp_sys_user_entry *nm, char **name, int *cont)
 {
-    if (nm == NULL || name == NULL) {
+    if (nm == NULL || name == NULL || cont == NULL) {
         return ISO_NULL_POINTER;
     }
     if (nm->sig[0] != 'N' || nm->sig[1] != 'M') {
@@ -361,7 +392,13 @@ int read_rr_NM(struct susp_sys_user_entry *nm, char **name, int *cont)
         
     /* concatenate the results */
     if (*cont) {
-        *name = realloc(*name, strlen(*name) + nm->len_sue[0] - 5 + 1);
+        char *next;
+        if (*name == NULL)
+            return ISO_WRONG_RR;
+        next = realloc(*name, strlen(*name) + nm->len_sue[0] - 5 + 1);
+        if (next == NULL)
+            return ISO_OUT_OF_MEM;
+        *name = next;
         strncat(*name, (char*)nm->data.NM.name, nm->len_sue[0] - 5);
     } else {
         *name = iso_util_strcopy((char*)nm->data.NM.name, nm->len_sue[0] - 5);
@@ -397,16 +434,27 @@ int read_rr_SL(struct susp_sys_user_entry *sl, char **dest, int *cont,
 {
     int pos;
     
-    if (sl == NULL || dest == NULL) {
+    if (sl == NULL || dest == NULL || cont == NULL || first_component == NULL) {
         return ISO_NULL_POINTER;
     }
     if (sl->sig[0] != 'S' || sl->sig[1] != 'L') {
         return ISO_WRONG_ARG_VALUE;
     }
     
-    for (pos = 0; pos + 5 < sl->len_sue[0]; 
-        pos += 2 + sl->data.SL.comps[pos + 1]) {
-        char *comp;
+    if (sl->len_sue[0] < 5 || (*cont && *dest == NULL))
+        return ISO_WRONG_RR;
+
+    /* Validate the complete component list before appending any text. */
+    for (pos = 0; pos + 5 < sl->len_sue[0];
+         pos += 2 + sl->data.SL.comps[pos + 1]) {
+        if (sl->len_sue[0] - 5 - pos < 2 ||
+            sl->data.SL.comps[pos + 1] > sl->len_sue[0] - 7 - pos)
+            return ISO_WRONG_RR;
+    }
+
+    for (pos = 0; pos + 5 < sl->len_sue[0];
+         pos += 2 + sl->data.SL.comps[pos + 1]) {
+        char *comp, *next;
         uint8_t len;
         uint8_t flags = sl->data.SL.comps[pos];
 
@@ -449,10 +497,10 @@ int read_rr_SL(struct susp_sys_user_entry *sl, char **dest, int *cont,
             /* new component */
             size_t size = strlen(*dest);
 
-            *dest = realloc(*dest, strlen(*dest) + len + 2);
-            if (*dest == NULL) {
+            next = realloc(*dest, size + len + 2);
+            if (next == NULL)
                 return ISO_OUT_OF_MEM;
-            }
+            *dest = next;
             /* it is a new component, insert the '/' if it is not the first */
             if (*first_component == 0) {
                 (*dest)[size] = '/';
@@ -461,10 +509,10 @@ int read_rr_SL(struct susp_sys_user_entry *sl, char **dest, int *cont,
             strncat(*dest, comp, len);
         } else if (*cont == 2) {
             /* the component continues */
-            *dest = realloc(*dest, strlen(*dest) + len + 1);
-            if (*dest == NULL) {
+            next = realloc(*dest, strlen(*dest) + len + 1);
+            if (next == NULL)
                 return ISO_OUT_OF_MEM;
-            }
+            *dest = next;
             /* we don't have to add the '/' */
             strncat(*dest, comp, len);
         } else {
