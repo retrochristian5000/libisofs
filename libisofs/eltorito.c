@@ -899,7 +899,7 @@ write_section_header(uint8_t *buf, Ecma119Image *t, int idx, int num_entries)
                       0x90 + (idx == t->catalog->num_bootimages - num_entries);
     e->platform_id[0] = t->catalog->bootimages[idx]->platform_id;
     e->num_entries[0] = num_entries & 0xff;
-    e->num_entries[1] = (num_entries >> 8) & 0xff;;
+    e->num_entries[1] = (num_entries >> 8) & 0xff;
     id_string = (char *) e->id_string;
     memcpy(id_string,  t->catalog->bootimages[idx]->id_string,
            sizeof(e->id_string));
@@ -948,6 +948,8 @@ int write_section_entry(uint8_t *buf, Ecma119Image *t, int idx)
 
     se->boot_indicator[0] = img->bootable ? 0x88 : 0x00;
     se->boot_media_type[0] = img->type;
+    if (idx != 0)
+        se->boot_media_type[0] |= img->media_flags & 0xc0;
     iso_lsb(se->load_seg, img->load_seg, 2);
     se->system_type[0] = img->partition_type;
 
@@ -1010,8 +1012,11 @@ int write_section_entry(uint8_t *buf, Ecma119Image *t, int idx)
         iso_lsb(se->block, t->bootsrc[idx]->sections[0].block, 4);
     }
 
-    se->selec_criteria[0] = img->selection_crit[0];
-    memcpy(se->vendor_sc, img->selection_crit + 1, 19);
+    /* Bytes 12..31 of the default entry are reserved. */
+    if (idx != 0) {
+        se->selec_criteria[0] = img->selection_crit[0];
+        memcpy(se->vendor_sc, img->selection_crit + 1, 19);
+    }
     return ISO_SUCCESS;
 }
 
@@ -1117,6 +1122,7 @@ int catalog_read(IsoStream *stream, void *buf, size_t count)
 
     len = MIN(count, (size_t) (BLOCK_SIZE - data->offset));
     memcpy(buf, data->buffer + data->offset, len);
+    data->offset += len;
     return len;
 }
 

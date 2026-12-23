@@ -454,8 +454,8 @@ typedef struct
     unsigned char boot_flags[Libisofs_max_boot_imageS]; /* bit0= bootable */
     unsigned char media_types[Libisofs_max_boot_imageS];
     unsigned char partition_types[Libisofs_max_boot_imageS];
-    short load_segs[Libisofs_max_boot_imageS];
-    short load_sizes[Libisofs_max_boot_imageS];
+    uint16_t load_segs[Libisofs_max_boot_imageS];
+    uint16_t load_sizes[Libisofs_max_boot_imageS];
     /** Block addresses of for El-Torito boot images.
         Needed to recognize them when the get read from the directory tree.
      */
@@ -2898,6 +2898,78 @@ ex:;
     return ret;
 }
 
+/* The importer has always limited retained catalogs to ten blocks.
+ * Read only the sectors actually needed, keeping the raw catalog bytes.
+ */
+#define EL_TORITO_CAT_MAX_BLOCKS 10
+
+static
+int read_catalog_record(_ImageFsData *data, uint32_t block,
+                        unsigned char *buffer, unsigned int offset,
+                        unsigned int *loaded)
+{
+    unsigned int index = offset / BLOCK_SIZE;
+    int ret;
+
+    if (index >= EL_TORITO_CAT_MAX_BLOCKS ||
+        index > UINT32_MAX - block ||
+        (uint64_t) block + index >=
+            (uint64_t) data->session_lba + data->nblocks)
+        return ISO_WRONG_EL_TORITO;
+    while (*loaded <= index) {
+        ret = data->src->read_block(data->src, block + *loaded,
+                                   buffer + *loaded * BLOCK_SIZE);
+        if (ret < 0)
+            return ret;
+        (*loaded)++;
+    }
+    return ISO_SUCCESS;
+}
+
+/* Validate, then import one 32-byte boot image entry. The public boot image
+ * model has no storage for continuation selection criteria, so refuse them
+ * rather than inventing extra boot images or discarding boot restrictions.
+ */
+static
+int import_catalog_entry(_ImageFsData *data, unsigned char *record,
+                         uint8_t platform_id, uint8_t *id_string,
+                         int is_default)
+{
+    struct el_torito_section_entry *entry =
+                        (struct el_torito_section_entry *) record;
+    uint8_t media = entry->boot_media_type[0];
+    int idx = data->num_bootimgs;
+
+    if (entry->boot_indicator[0] != 0 &&
+        entry->boot_indicator[0] != 0x88)
+        return ISO_WRONG_EL_TORITO;
+    if ((media & 0xf) > 4 || (media & 0x10) ||
+        (is_default && (media & 0xf0)))
+        return ISO_WRONG_EL_TORITO;
+    if (media & 0x20)
+        return ISO_UNSUPPORTED_EL_TORITO;
+    /* Beyond the public image-list limit still validate catalog structure. */
+    if (idx >= Libisofs_max_boot_imageS)
+        return 0;
+
+    data->platform_ids[idx] = platform_id;
+    memset(data->id_strings[idx], 0, 28);
+    memcpy(data->id_strings[idx], id_string, is_default ? 24 : 28);
+    data->boot_flags[idx] = entry->boot_indicator[0] == 0x88;
+    data->media_types[idx] = media;
+    data->partition_types[idx] = entry->system_type[0];
+    data->load_segs[idx] = iso_read_lsb(entry->load_seg, 2);
+    data->load_sizes[idx] = iso_read_lsb(entry->sec_count, 2);
+    data->bootblocks[idx] = iso_read_lsb(entry->block, 4);
+    memset(data->selection_crits[idx], 0, 20);
+    if (!is_default) {
+        data->selection_crits[idx][0] = entry->selec_criteria[0];
+        memcpy(data->selection_crits[idx] + 1, entry->vendor_sc, 19);
+    }
+    data->num_bootimgs++;
+    return ISO_SUCCESS;
+}
+
 /**
  * @return
  *      1 success, 0 ignored, < 0 error
@@ -2905,116 +2977,89 @@ ex:;
 static
 int read_el_torito_boot_catalog(_ImageFsData *data, uint32_t block)
 {
-    int ret, i, rx, last_done, idx, bufsize;
+    int ret, i, last_done, truncated = 0;
+    unsigned int rx = 64, loaded = 0, count;
+    uint32_t checksum = 0;
     struct el_torito_validation_entry *ve;
     struct el_torito_section_header *sh;
-    struct el_torito_section_entry *entry; /* also usable as default_entry */
-    unsigned char *buffer = NULL, *rpt;
+    unsigned char *buffer = NULL;
 
-    LIBISO_ALLOC_MEM(buffer, unsigned char, BLOCK_SIZE);
     data->num_bootimgs = 0;
     data->catsize = 0;
-    ret = data->src->read_block(data->src, block, buffer);
-    if (ret < 0) {
+    data->eltorito = 0;
+    free(data->catcontent);
+    data->catcontent = NULL;
+
+    if (block == 0) {
+        ret = ISO_WRONG_EL_TORITO; goto ex;
+    }
+    LIBISO_ALLOC_MEM(buffer, unsigned char,
+                     EL_TORITO_CAT_MAX_BLOCKS * BLOCK_SIZE);
+    ret = read_catalog_record(data, block, buffer, 0, &loaded);
+    if (ret < 0)
         goto ex;
+    ve = (struct el_torito_validation_entry *) buffer;
+    for (i = 0; i < 32; i += 2)
+        checksum += iso_read_lsb(buffer + i, 2);
+    if (ve->header_id[0] != 1 || ve->key_byte1[0] != 0x55 ||
+        ve->key_byte2[0] != 0xAA || (checksum & 0xffff)) {
+        ret = ISO_WRONG_EL_TORITO; goto ex;
     }
 
-    ve = (struct el_torito_validation_entry*)buffer;
+    ret = import_catalog_entry(data, buffer + 32, ve->platform_id[0],
+                               ve->id_string, 1);
+    if (ret < 0)
+        goto ex;
 
-    /* check if it is a valid catalog (TODO: check also the checksum)*/
-    if ( (ve->header_id[0] != 1) || (ve->key_byte1[0] != 0x55)
-         || (ve->key_byte2[0] != 0xAA) ) {
-        iso_msg_submit(data->msgid, ISO_WRONG_EL_TORITO, 0,
-                      "Wrong or damaged El-Torito Catalog. El-Torito info "
-                      "will be ignored.");
-        {ret = ISO_WRONG_EL_TORITO; goto ex;}
-    }
-
-    /* ok, once we are here we assume it is a valid catalog */
-
-    /* parse the default entry */
-    entry = (struct el_torito_section_entry *)(buffer + 32);
-
-    data->eltorito = 1;
-    /* The Default Entry is declared mandatory */
-    data->catsize = 64;
-    data->num_bootimgs = 1;
-    data->platform_ids[0] = ve->platform_id[0];
-    memcpy(data->id_strings[0], ve->id_string, 24);
-    memset(data->id_strings[0] + 24, 0, 4);
-    data->boot_flags[0] = entry->boot_indicator[0] ? 1 : 0;
-    data->media_types[0] = entry->boot_media_type[0];
-    data->partition_types[0] = entry->system_type[0];
-    data->load_segs[0] = iso_read_lsb(entry->load_seg, 2);
-    data->load_sizes[0] = iso_read_lsb(entry->sec_count, 2);
-    data->bootblocks[0] = iso_read_lsb(entry->block, 4);
-    /* The Default Entry has no selection criterion */
-    memset(data->selection_crits[0], 0, 20);
-
-    /* Read eventual more entries from the boot catalog */
-    last_done = 0;
-    for (rx = 64; (buffer[rx] & 0xfe) == 0x90 && !last_done; rx += 32) {
-        last_done = buffer[rx] & 1;
-        /* Read Section Header */
-
-        /* >>> ts B10703 : load a new buffer if needed */;
-
+    /* The default entry alone is a complete catalog if followed by padding. */
+    last_done = buffer[rx] == 0;
+    while (!last_done) {
+        ret = read_catalog_record(data, block, buffer, rx, &loaded);
+        if (ret < 0)
+            goto ex;
         sh = (struct el_torito_section_header *) (buffer + rx);
-        data->catsize += 32;
-        for (i = 0; i < sh->num_entries[0]; i++) {
-            rx += 32;
-            data->catsize += 32;
-
-            /* >>> ts B10703 : load a new buffer if needed */;
-
-            if (data->num_bootimgs >= Libisofs_max_boot_imageS) {
-
-                /* >>> ts B10703 : need to continue rather than abort */;
-
-                iso_msg_submit(data->msgid, ISO_EL_TORITO_WARN, 0,
-                               "Too many boot images found. List truncated.");
-                goto after_bootblocks;
-            }
-            /* Read bootblock from section entry */
-            entry = (struct el_torito_section_entry *)(buffer + rx);
-            idx = data->num_bootimgs;
-            data->platform_ids[idx] = sh->platform_id[0];
-            memcpy(data->id_strings[idx], sh->id_string, 28);
-            data->boot_flags[idx] = entry->boot_indicator[0] ? 1 : 0;
-            data->media_types[idx] = entry->boot_media_type[0];
-            data->partition_types[idx] = entry->system_type[0];
-            data->load_segs[idx] = iso_read_lsb(entry->load_seg, 2);
-            data->load_sizes[idx] = iso_read_lsb(entry->sec_count, 2);
-            data->bootblocks[idx] = iso_read_lsb(entry->block, 4);
-            data->selection_crits[idx][0] = entry->selec_criteria[0];
-            memcpy(data->selection_crits[idx] + 1, entry->vendor_sc, 19);
-            data->num_bootimgs++;
+        if ((sh->header_indicator[0] & 0xfe) != 0x90) {
+            ret = ISO_WRONG_EL_TORITO; goto ex;
+        }
+        last_done = sh->header_indicator[0] & 1;
+        count = iso_read_lsb(sh->num_entries, 2);
+        rx += 32;
+        if (count == 0 ||
+            count > (EL_TORITO_CAT_MAX_BLOCKS * BLOCK_SIZE - rx) / 32) {
+            ret = ISO_WRONG_EL_TORITO; goto ex;
+        }
+        for (i = 0; i < (int) count; i++, rx += 32) {
+            ret = read_catalog_record(data, block, buffer, rx, &loaded);
+            if (ret < 0)
+                goto ex;
+            ret = import_catalog_entry(data, buffer + rx, sh->platform_id[0],
+                                       sh->id_string, 0);
+            if (ret < 0)
+                goto ex;
+            if (ret == 0)
+                truncated = 1;
         }
     }
-after_bootblocks:;
-    if(data->catsize > 0) {
-      if(data->catcontent != NULL)
-          free(data->catcontent);
-      if(data->catsize > 10 * BLOCK_SIZE)
-          data->catsize = 10 * BLOCK_SIZE;
-      bufsize = data->catsize;
-      if (bufsize % BLOCK_SIZE)
-          bufsize += BLOCK_SIZE - (bufsize % BLOCK_SIZE);
-      data->catcontent = calloc(bufsize , 1);
-      if(data->catcontent == NULL) {
-         data->catsize = 0;
-         ret = ISO_OUT_OF_MEM;
-         goto ex; 
-      }
-      for(rx = 0; rx < bufsize; rx += BLOCK_SIZE) {
-        rpt = (unsigned char *) (data->catcontent + rx);
-        ret = data->src->read_block(data->src, block + rx / BLOCK_SIZE, rpt);
-        if (ret < 0)
-           goto ex;
-      }
-    }
+
+    if (truncated)
+        iso_msg_submit(data->msgid, ISO_EL_TORITO_WARN, 0,
+                       "Too many boot images found. List truncated.");
+    data->catsize = rx;
+    data->catcontent = (char *) buffer;
+    buffer = NULL;
+    data->eltorito = 1;
     ret = ISO_SUCCESS;
 ex:;
+    if (ret < 0) {
+        data->num_bootimgs = 0;
+        if (ret == (int) ISO_WRONG_EL_TORITO)
+            iso_msg_submit(data->msgid, ISO_WRONG_EL_TORITO, 0,
+              "Wrong or damaged El-Torito Catalog. El-Torito info will be ignored.");
+        else if (ret == (int) ISO_UNSUPPORTED_EL_TORITO)
+            iso_msg_submit(data->msgid, ISO_UNSUPPORTED_EL_TORITO, 0,
+              "El-Torito section selection extensions are not supported. "
+              "El-Torito info will be ignored.");
+    }
     LIBISO_FREE_MEM(buffer);
     return ret;
 }
@@ -6993,7 +7038,8 @@ int iso_image_import(IsoImage *image, IsoDataSource *src,
             boot_image->image = NULL;
             boot_image->image_path = NULL;
             boot_image->bootable = data->boot_flags[idx] & 1;
-            boot_image->type = data->media_types[idx];
+            boot_image->type = data->media_types[idx] & 0x0f;
+            boot_image->media_flags = data->media_types[idx] & 0xc0;
             boot_image->partition_type = data->partition_types[idx];
             boot_image->load_seg = data->load_segs[idx];
             boot_image->load_size = data->load_sizes[idx];

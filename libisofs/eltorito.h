@@ -89,6 +89,7 @@ struct el_torito_boot_image {
                               0=no emulation , 1=fd 1.2 MB , 2=fd 1.4 MB
                               3=fd 3.8 MB , 4=hdd (size in partition table)
                          */
+    unsigned char media_flags; /**< Section entry ATAPI/SCSI driver flags */
     unsigned char partition_type; /**< type of partition for HD-emul images */
     uint32_t emul_hdd_size; /* 512-bytes LBA after highest partition end from
                                HD-emul partition table

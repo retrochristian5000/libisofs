@@ -71,6 +71,14 @@ jobs:
             -fsanitize=address,undefined --param asan-globals=0 -g \
             test/test_iso_read_bounds.c -Wl,--gc-sections -o /tmp/libisofs-read-bounds
           /tmp/libisofs-read-bounds
+      - name: Check El Torito catalog bounds and stream offsets
+        run: |
+          gcc -DHAVE_STDINT_H=1 -DHAVE_TIMEGM=1 -D_GNU_SOURCE \
+            -Ilibisofs -std=gnu11 -ffunction-sections -fdata-sections \
+            -fsanitize=address,undefined --param asan-globals=0 -g \
+            test/test_eltorito_catalog.c libisofs/util.c \
+            -Wl,--gc-sections -o /tmp/libisofs-eltorito-catalog
+          /tmp/libisofs-eltorito-catalog
       - name: Compile public header with strict prototypes
         shell: bash
         run: |
@@ -147,7 +155,14 @@ jobs:
           assert sum(struct.unpack("<16H", catalog[:32])) % 65536 == 0
           assert catalog[32] == 0x88
           print("Rock Ridge filesystem and El Torito catalog round-trip passed")
+          broken = bytearray(data)
+          broken[lba * 2048 + 28] ^= 1
+          pathlib.Path(sys.argv[1]).with_name("bad-checksum.iso").write_bytes(broken)
           PY
+          cc -DHAVE_STDINT_H=1 -I../libisofs ../test/test_eltorito_import.c \
+            libisofs/.libs/libisofs.a -pthread -lz -o "$fixture/catalog-reader"
+          "$fixture/catalog-reader" "$fixture/boot.iso" 1
+          "$fixture/catalog-reader" "$fixture/bad-checksum.iso" 0
 
       - name: Test real ISO file reads and malformed directory records
         working-directory: build-strict
