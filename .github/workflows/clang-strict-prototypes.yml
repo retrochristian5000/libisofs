@@ -64,6 +64,13 @@ jobs:
             libisofs/rockridge_read.c libisofs/util.c \
             -Wl,--gc-sections,--wrap=realloc -o /tmp/libisofs-susp-bounds
           /tmp/libisofs-susp-bounds
+      - name: Check ISO directory records and file-read recovery
+        run: |
+          gcc -DHAVE_STDINT_H=1 -DHAVE_TIMEGM=1 -D_GNU_SOURCE \
+            -Ilibisofs -std=gnu11 -ffunction-sections -fdata-sections \
+            -fsanitize=address,undefined --param asan-globals=0 -g \
+            test/test_iso_read_bounds.c -Wl,--gc-sections -o /tmp/libisofs-read-bounds
+          /tmp/libisofs-read-bounds
       - name: Compile public header with strict prototypes
         shell: bash
         run: |
@@ -141,3 +148,46 @@ jobs:
           assert catalog[32] == 0x88
           print("Rock Ridge filesystem and El Torito catalog round-trip passed")
           PY
+
+      - name: Test real ISO file reads and malformed directory records
+        working-directory: build-strict
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir "$fixture/tree"
+          python3 - "$fixture/tree" <<'PYFIX'
+          import pathlib, sys
+          tree = pathlib.Path(sys.argv[1])
+          (tree / "payload.bin").write_bytes(bytes((i * 13 + 7) % 256 for i in range(8192)))
+          for i in range(100):
+              (tree / f"file{i:03}.txt").write_text("fixture")
+          PYFIX
+          demo/demo -iso -R "$fixture/tree" "$fixture/good.iso"
+          cc -DHAVE_STDINT_H=1 -I../libisofs ../test/test_iso_image_read.c \
+            libisofs/.libs/libisofs.a -pthread -lz -o "$fixture/reader"
+          "$fixture/reader" "$fixture/good.iso" good
+          python3 - "$fixture" <<'PYFIX'
+          import pathlib, struct, sys
+          root = pathlib.Path(sys.argv[1])
+          image = (root / "good.iso").read_bytes()
+          pvd = 16 * 2048
+          assert image[pvd:pvd + 7] == b"\x01CD001\x01"
+          lba = struct.unpack_from("<I", image, pvd + 158)[0]
+          start = lba * 2048
+          pos = start + image[start]
+          pos += image[pos]
+          assert image[pos] >= 34
+          for label, index, value in (
+              ("short", pos, 1),
+              ("identifier", pos + 32, 255),
+              ("root", start, 1),
+          ):
+              bad = bytearray(image)
+              bad[index] = value
+              (root / f"{label}.iso").write_bytes(bad)
+          PYFIX
+          for name in short identifier root; do
+            "$fixture/reader" "$fixture/$name.iso" bad
+          done

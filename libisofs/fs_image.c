@@ -698,6 +698,24 @@ int ifs_access(IsoFileSource *src)
     return ISO_SUCCESS;
 }
 
+/* ECMA-119 directory records cannot straddle a logical sector.
+ * Check the fixed fields and identifier (including its padding) before
+ * passing the record to the filesystem or Rock Ridge readers.
+ */
+static
+int dir_record_fits(const uint8_t *record, uint32_t available)
+{
+    unsigned int len, id_len;
+
+    if (available < 34)
+        return 0;
+    len = record[0];
+    if (len < 34 || len > available)
+        return 0;
+    id_len = record[32];
+    return id_len != 0 && 33 + id_len + !(id_len & 1) <= len;
+}
+
 /**
  * Read all directory records in a directory, and creates an IsoFileSource for
  * each of them, storing them in the data field of the IsoFileSource for the
@@ -725,7 +743,11 @@ int read_dir(ImageFileSourceData *data)
     fs = data->fs;
     fsdata = fs->data;
 
-    /* a dir has always a single extent */
+    /* A directory has a single extent. */
+    if (data->nsections != 1 || data->sections == NULL ||
+        data->sections[0].size < 68) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     block = data->sections[0].block;
     ret = fsdata->src->read_block(fsdata->src, block, buffer);
     if (ret < 0) {
@@ -734,31 +756,45 @@ int read_dir(ImageFileSourceData *data)
 
     /* "." entry, get size of the dir and skip */
     record = (struct ecma119_dir_record *)(buffer + pos);
+    if (!dir_record_fits(buffer, MIN(BLOCK_SIZE, data->sections[0].size))) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     size = iso_read_bb(record->length, 4, NULL);
+    if (size > data->sections[0].size || size < record->len_dr[0]) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     tlen += record->len_dr[0];
     pos += record->len_dr[0];
 
     /* skip ".." */
+    if (!dir_record_fits(buffer + pos, MIN(BLOCK_SIZE - pos, size - tlen))) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     record = (struct ecma119_dir_record *)(buffer + pos);
     tlen += record->len_dr[0];
     pos += record->len_dr[0];
 
     while (tlen < size) {
 
-        record = (struct ecma119_dir_record *)(buffer + pos);
-        if (pos == 2048 || record->len_dr[0] == 0) {
-            /*
-             * The directory entries are split in several blocks
-             * read next block
-             */
-            ret = fsdata->src->read_block(fsdata->src, ++block, buffer);
-            if (ret < 0) {
-                goto ex;
+        if (pos == BLOCK_SIZE || buffer[pos] == 0) {
+            /* Padding in the final sector is not another directory sector. */
+            tlen += MIN(BLOCK_SIZE - pos, size - tlen);
+            if (tlen == size)
+                break;
+            if (block == UINT32_MAX) {
+                ret = ISO_WRONG_ECMA119; goto ex;
             }
-            tlen += 2048 - pos;
+            ret = fsdata->src->read_block(fsdata->src, ++block, buffer);
+            if (ret < 0)
+                goto ex;
             pos = 0;
             continue;
         }
+        if (!dir_record_fits(buffer + pos,
+                             MIN(BLOCK_SIZE - pos, size - tlen))) {
+            ret = ISO_WRONG_ECMA119; goto ex;
+        }
+        record = (struct ecma119_dir_record *)(buffer + pos);
 
         /* (Vreixo:)
          * What about ignoring files with existence flag?
@@ -813,6 +849,7 @@ int read_dir(ImageFileSourceData *data)
                 free(ifsdata->name);
                 free(ifsdata);
                 free(child);
+                child = NULL;
             }
             goto ex;
         }
@@ -823,6 +860,7 @@ int read_dir(ImageFileSourceData *data)
             node = malloc(sizeof(struct child_list));
             if (node == NULL) {
                 iso_file_source_unref(child);
+                child = NULL;
                 {ret = ISO_OUT_OF_MEM; goto ex;}
             }
             /*
@@ -840,8 +878,15 @@ int read_dir(ImageFileSourceData *data)
         pos += record->len_dr[0];
     }
 
-    ret = ISO_SUCCESS;
+    ret = child == NULL ? ISO_SUCCESS : ISO_WRONG_ECMA119;
 ex:;
+    if (child != NULL) {
+        ImageFileSourceData *partial = child->data;
+        free(partial->sections);
+        free(partial->name);
+        free(partial);
+        free(child);
+    }
     LIBISO_FREE_MEM(buffer);
     return ret;
 }
@@ -879,6 +924,7 @@ int ifs_open(IsoFileSource *src)
         if (ret < 0) {
             /* free probably allocated children */
             child_list_free((struct child_list*)data->data.content);
+            data->data.content = NULL;
         } else {
             data->opened = 2;
         }
@@ -892,6 +938,7 @@ int ifs_open(IsoFileSource *src)
         }
         data->data.content = malloc(BLOCK_SIZE);
         if (data->data.content == NULL) {
+            data->fs->close(data->fs);
             return ISO_OUT_OF_MEM;
         }
         data->data.offset = 0;
@@ -940,74 +987,34 @@ int ifs_close(IsoFileSource *src)
     return ISO_SUCCESS;
 }
 
-/**
- * Computes the block where the given offset should start.
+/* Map a byte offset to its physical block and remaining readable bytes.
+ * Reject missing extents and LBA overflow instead of falling back to LBA 0.
  */
 static
-uint32_t block_from_offset(int nsections, struct iso_file_section *sections,
-                           off_t offset)
+int map_file_offset(int nsections, struct iso_file_section *sections,
+                    off_t offset, uint32_t *block, uint32_t *in_block,
+                    uint32_t *available)
 {
-    int section = 0;
-    off_t bytes = 0;
+    int section;
+    uint64_t remaining;
 
-    do {
-        if ( (offset - bytes) < (off_t) sections[section].size ) {
-            return sections[section].block + (offset - bytes) / BLOCK_SIZE;
-        } else {
-            bytes += (off_t) sections[section].size;
-            section++;
+    if (offset < 0 || sections == NULL)
+        return ISO_WRONG_ECMA119;
+    remaining = (uint64_t) offset;
+    for (section = 0; section < nsections; section++) {
+        if (remaining < sections[section].size) {
+            uint32_t delta = remaining / BLOCK_SIZE;
+            if (delta > UINT32_MAX - sections[section].block)
+                return ISO_WRONG_ECMA119;
+            *block = sections[section].block + delta;
+            *in_block = remaining % BLOCK_SIZE;
+            *available = MIN(sections[section].size - remaining,
+                             BLOCK_SIZE - *in_block);
+            return ISO_SUCCESS;
         }
-
-    } while(section < nsections);
-    return 0; /* should never happen */
-}
-
-/**
- * Get the size available for reading on the corresponding block
- */
-static
-uint32_t size_available(int nsections, struct iso_file_section *sections,
-                           off_t offset)
-{
-    int section = 0;
-    off_t bytes = 0;
-
-    do {
-        if ( (offset - bytes) < (off_t) sections[section].size ) {
-            uint32_t curr_section_offset = (uint32_t)(offset - bytes);
-            uint32_t curr_section_left = sections[section].size - curr_section_offset;
-            uint32_t available = BLOCK_SIZE - curr_section_offset % BLOCK_SIZE;
-            return MIN(curr_section_left, available);
-        } else {
-            bytes += (off_t) sections[section].size;
-            section++;
-        }
-
-    } while(section < nsections);
-    return 0; /* should never happen */
-}
-
-/**
- * Get the block offset for reading the given file offset
- */
-static
-uint32_t block_offset(int nsections, struct iso_file_section *sections,
-                      off_t offset)
-{
-    int section = 0;
-    off_t bytes = 0;
-
-
-    do {
-        if ( (offset - bytes) < (off_t) sections[section].size ) {
-            return (uint32_t)(offset - bytes) % BLOCK_SIZE;
-        } else {
-            bytes += (off_t) sections[section].size;
-            section++;
-        }
-
-    } while(section < nsections);
-    return 0; /* should never happen */
+        remaining -= sections[section].size;
+    }
+    return ISO_WRONG_ECMA119;
 }
 
 /**
@@ -1033,7 +1040,7 @@ int ifs_read(IsoFileSource *src, void *buf, size_t count)
 {
     int ret;
     ImageFileSourceData *data;
-    uint32_t read = 0;
+    size_t read = 0;
 
     if (src == NULL || src->data == NULL || buf == NULL) {
         return ISO_NULL_POINTER;
@@ -1049,38 +1056,29 @@ int ifs_read(IsoFileSource *src, void *buf, size_t count)
         return ISO_FILE_IS_DIR;
     }
 
+    /* The public read API returns int, so larger requests are short reads. */
+    count = MIN(count, (size_t) INT_MAX);
     while (read < count && data->data.offset < data->info.st_size) {
+        uint32_t block, in_block, available;
         size_t bytes;
-        uint8_t *orig;
+        _ImageFsData *fsdata = data->fs->data;
 
-        if (block_offset(data->nsections, data->sections, data->data.offset) == 0) {
-            /* we need to buffer next block */
-            uint32_t block;
-            _ImageFsData *fsdata;
+        ret = map_file_offset(data->nsections, data->sections,
+                              data->data.offset, &block, &in_block, &available);
+        if (ret < 0)
+            return ret;
 
-            if (data->data.offset >= data->info.st_size) {
-                /* EOF */
-                break;
-            }
-            fsdata = data->fs->data;
-            block = block_from_offset(data->nsections, data->sections,
-                                      data->data.offset);
+        if (in_block == 0) {
             ret = fsdata->src->read_block(fsdata->src, block,
                                           data->data.content);
-            if (ret < 0) {
+            if (ret < 0)
                 return ret;
-            }
         }
 
-        /* how much can I read */
-        bytes = MIN(size_available(data->nsections, data->sections, data->data.offset),
-                    count - read);
-        if (data->data.offset + (off_t)bytes > data->info.st_size) {
-             bytes = data->info.st_size - data->data.offset;
-        }
-        orig = data->data.content;
-        orig += block_offset(data->nsections, data->sections, data->data.offset);
-        memcpy((uint8_t*)buf + read, orig, bytes);
+        bytes = MIN(available, count - read);
+        bytes = MIN(bytes, (uint64_t)(data->info.st_size - data->data.offset));
+        memcpy((uint8_t*)buf + read,
+               (uint8_t*)data->data.content + in_block, bytes);
         read += bytes;
         data->data.offset += (off_t)bytes;
     }
@@ -1091,8 +1089,9 @@ static
 off_t ifs_lseek(IsoFileSource *src, off_t offset, int flag)
 {
     ImageFileSourceData *data;
+    off_t base;
 
-    if (src == NULL) {
+    if (src == NULL || src->data == NULL) {
         return (off_t)((int) ISO_NULL_POINTER);
     }
     if (offset < (off_t)0) {
@@ -1109,40 +1108,43 @@ off_t ifs_lseek(IsoFileSource *src, off_t offset, int flag)
 
     switch (flag) {
     case 0: /* SEEK_SET */
-        data->data.offset = offset;
+        base = 0;
         break;
     case 1: /* SEEK_CUR */
-        data->data.offset += offset;
+        base = data->data.offset;
         break;
     case 2: /* SEEK_END */
-        /* do this make sense? */
-        data->data.offset = data->info.st_size + offset;
+        base = data->info.st_size;
         break;
     default:
         return (off_t)((int) ISO_WRONG_ARG_VALUE);
     }
+    /* Both operands are nonnegative; do not overflow signed off_t. */
+    if (base < 0 ||
+        (uintmax_t) offset > ((UINTMAX_C(1) << (sizeof(off_t) * CHAR_BIT - 1))
+                            - 1) - (uintmax_t) base)
+        return (off_t)((int) ISO_WRONG_ARG_VALUE);
+    offset += base;
 
-    /*
-     * We check for block_offset != 0 because if it is already 0, the block
-     * will be read from image in the read function
-     */
-    if (block_offset(data->nsections, data->sections, data->data.offset) != 0) {
-        /* we need to buffer the block */
-        uint32_t block;
-        _ImageFsData *fsdata;
+    if (offset < data->info.st_size) {
+        int ret;
+        uint32_t block, in_block, available;
+        _ImageFsData *fsdata = data->fs->data;
+        uint8_t buffer[BLOCK_SIZE];
 
-        if (data->data.offset < data->info.st_size) {
-            int ret;
-            fsdata = data->fs->data;
-            block = block_from_offset(data->nsections, data->sections,
-                                      data->data.offset);
-            ret = fsdata->src->read_block(fsdata->src, block,
-                                          data->data.content);
-            if (ret < 0) {
+        ret = map_file_offset(data->nsections, data->sections, offset,
+                              &block, &in_block, &available);
+        if (ret < 0)
+            return (off_t)ret;
+        if (in_block != 0) {
+            /* A failed sector read must not change the offset or cache. */
+            ret = fsdata->src->read_block(fsdata->src, block, buffer);
+            if (ret < 0)
                 return (off_t)ret;
-            }
+            memcpy(data->data.content, buffer, BLOCK_SIZE);
         }
     }
+    data->data.offset = offset;
     return data->data.offset;
 }
 
@@ -1602,7 +1604,7 @@ int iso_file_source_new_ifs(IsoImageFilesystem *fs, IsoFileSource *parent,
     int linkdestcont = 0;
     char *linkdest = NULL;
 
-    uint32_t relocated_dir = 0;
+    uint32_t relocated_dir = 0, extent_block, extent_size;
 
     unsigned char *aa_string = NULL;
     size_t aa_size = 0, aa_len = 0, prev_field = 0;
@@ -1624,6 +1626,17 @@ int iso_file_source_new_ifs(IsoImageFilesystem *fs, IsoFileSource *parent,
     }
 
     fsdata = (_ImageFsData*)fs->data;
+
+    extent_block = iso_read_bb(record->block, 4, NULL);
+    extent_size = iso_read_bb(record->length, 4, NULL);
+    if (record->len_xa[0] > UINT32_MAX - extent_block) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
+    extent_block += record->len_xa[0];
+    if (extent_size != 0 &&
+        (extent_size - 1) / BLOCK_SIZE > UINT32_MAX - extent_block) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
 
     memset(&atts, 0, sizeof(struct stat));
     atts.st_nlink = 1;
@@ -1737,9 +1750,8 @@ int iso_file_source_new_ifs(IsoImageFilesystem *fs, IsoFileSource *parent,
             ret = ISO_OUT_OF_MEM;
             goto ifs_cleanup;
         }
-        ifsdata->sections[ifsdata->nsections].block =
-                       iso_read_bb(record->block, 4, NULL) + record->len_xa[0];
-        ifsdata->sections[ifsdata->nsections].size = iso_read_bb(record->length, 4, NULL);
+        ifsdata->sections[ifsdata->nsections].block = extent_block;
+        ifsdata->sections[ifsdata->nsections].size = extent_size;
 
         ifsdata->info.st_size += (off_t) ifsdata->sections[ifsdata->nsections].size;
         ifsdata->nsections++;
@@ -2201,6 +2213,10 @@ invalid_zf:
             goto ex;
         }
 
+        if (!dir_record_fits(buffer, BLOCK_SIZE)) {
+            ret = ISO_WRONG_ECMA119; goto ex;
+        }
+
         /* Call with flag bit1 to prevent further CL relocation */
         ret = iso_file_source_new_ifs(fs, parent,
                                       (struct ecma119_dir_record*) buffer,
@@ -2240,7 +2256,7 @@ invalid_zf:
     }
 
     /* the size is read from iso directory record */
-    atts.st_size = iso_read_bb(record->length, 4, NULL);
+    atts.st_size = extent_size;
 
     /* Fill last entries */
     atts.st_dev = fsdata->id;
@@ -2327,9 +2343,8 @@ invalid_zf:
         ret = ISO_OUT_OF_MEM;
         goto ifs_cleanup;
     }
-    ifsdata->sections[ifsdata->nsections].block =
-                       iso_read_bb(record->block, 4, NULL) + record->len_xa[0];
-    ifsdata->sections[ifsdata->nsections].size = iso_read_bb(record->length, 4, NULL);
+    ifsdata->sections[ifsdata->nsections].block = extent_block;
+    ifsdata->sections[ifsdata->nsections].size = extent_size;
     ifsdata->nsections++;
 
     if (S_ISLNK(atts.st_mode)) {
@@ -2388,6 +2403,10 @@ int ifs_get_root(IsoFilesystem *fs, IsoFileSource **root)
     }
 
     /* get root attributes from "." entry */
+    if (!dir_record_fits(buffer, BLOCK_SIZE)) {
+        ifs_fs_close((IsoImageFilesystem*)fs);
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     *root = NULL;
     ret = iso_file_source_new_ifs((IsoImageFilesystem*)fs, NULL,
                                   (struct ecma119_dir_record*) buffer,
@@ -2619,6 +2638,9 @@ int read_root_susp_entries(_ImageFsData *data, uint32_t block)
     }
 
     /* record will be the "." directory entry for the root record */
+    if (!dir_record_fits(buffer, BLOCK_SIZE)) {
+        ret = ISO_WRONG_ECMA119; goto ex;
+    }
     record = (struct ecma119_dir_record *)buffer;
 
 #ifdef Libisofs_syslinux_tesT
